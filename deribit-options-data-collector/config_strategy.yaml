@@ -80,8 +80,10 @@ strategies:
         symbols: ["BTC_USDC-PERPETUAL", "ETH_USDC-PERPETUAL", "SOL_USDC-PERPETUAL"]
         frequency: "1s"
       - data_type: "funding_rate"
-        exchanges: ["binance", "deribit", "hyperliquid"]
-        symbols: ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BTC_USDC-PERPETUAL", "ETH_USDC-PERPETUAL", "SOL_USDC-PERPETUAL", "BTC", "ETH", "SOL"]
+        # 2026-09-04 甲案收敛（用户拍板）：binance/hyperliquid funding 真源=panel-collector（全史+横截面），
+        # v2 只留 deribit 本所 funding（与 freeapis_v2 目录旧序列切割，湖侧标 legacy）
+        exchanges: ["deribit"]
+        symbols: ["BTC_USDC-PERPETUAL", "ETH_USDC-PERPETUAL", "SOL_USDC-PERPETUAL"]
         frequency: "8h"
   synthetic_covered_call:
     priority: "P0"
@@ -95,6 +97,8 @@ strategies:
         symbols: ["BTC_USDC", "ETH_USDC", "SOL_USDC"]
         frequency: "5s"
       - data_type: "funding_rate"
-        exchanges: ["binance", "deribit", "hyperliquid"]
-        symbols: ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BTC_USDC-PERPETUAL", "ETH_USDC-PERPETUAL", "SOL_USDC-PERPETUAL", "BTC", "ETH", "SOL"]
+        # 2026-09-04 甲案收敛（用户拍板）：binance/hyperliquid funding 真源=panel-collector（全史+横截面），
+        # v2 只留 deribit 本所 funding（与 freeapis_v2 目录旧序列切割，湖侧标 legacy）
+        exchanges: ["deribit"]
+        symbols: ["BTC_USDC-PERPETUAL", "ETH_USDC-PERPETUAL", "SOL_USDC-PERPETUAL"]
         frequency: "8h"

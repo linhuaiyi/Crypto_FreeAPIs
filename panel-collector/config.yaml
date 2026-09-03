@@ -60,9 +60,11 @@ exchanges:
     base_url: "https://www.deribit.com/api/v2"
     rate_limit: {requests_per_second: 15}
     symbols:
-      BTC: "BTC-PERPETUAL"
-      ETH: "ETH-PERPETUAL"
-      SOL: "SOL-PERPETUAL"
+      # 2026-09-04 甲案对齐（用户拍板）：切 USDC 本位永续，与 regime A（USDC 口径）自洽；
+      # 键同时换新（BTCUSDC 等）→ 新文件新序列，旧 coin-margged BTC_*.parquet 序列止于切换日（湖侧归档 legacy）
+      BTCUSDC: "BTC_USDC-PERPETUAL"
+      ETHUSDC: "ETH_USDC-PERPETUAL"
+      SOLUSDC: "SOL_USDC-PERPETUAL"
     data_types:
       ohlcv: {enabled: true, source: api, timeframes: [1h, 4h, 1d]}
       # funding 不采（去重规则）：湖内真源 = raw.deribit.funding_rate（v2 采集器，2026-08-10→）
