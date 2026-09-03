@@ -207,6 +207,23 @@ class PanelCollector:
         df = vision.download_daily_klines(ex_sym, kind, "1m", day)
         return self._save_ohlcv_df(ex_name, unified, ex_sym, "1m", df)
 
+    def _deep_backfill_backward(self, ex_name: str, unified: str, ex_sym: str, tf: str,
+                                start_ms: int, end_ms: int) -> None:
+        """向过去深回补 [start_ms, end_ms)：REST 源（deribit/hyperliquid 等）无归档路径，
+        借 fetcher 的区间分块拉取能力回挖存量最早点之前的历史。API 有多少回多少；
+        早于上市的空区间 fetcher 返回空即止。写入走 store.save（锁+去重，与存量无缝合并）。"""
+        fetcher = self.ohlcv_fetchers[ex_name]
+        try:
+            records = fetcher.fetch_ohlcv(ex_sym, tf, start_ms, end_ms)
+        except Exception as e:
+            logger.warning(f"[{ex_name}] {unified} {tf} 深回补失败: {e}")
+            return
+        if records:
+            n = self.store.save(ex_name, unified, tf, records)
+            logger.info(f"[{ex_name}] {unified} {tf} 深回补: 返回 {len(records)} 行, 新增 {n}")
+        else:
+            logger.info(f"[{ex_name}] {unified} {tf} 深回补: 区间无数据（早于上市或该段无历史）")
+
     def _rest_gapfill(self, ex_name: str, unified: str, ex_sym: str, tf: str,
                       window_days: Optional[int] = None) -> int:
         """REST 增量：从 store 最后时间戳续到 now；窗口外的深洞留给 backfill。"""
@@ -357,7 +374,13 @@ class PanelCollector:
                 else:
                     for tf in tfs:
                         last = self.store.get_last_timestamp(ex_name, unified, tf)
+                        first = self.store.get_first_timestamp(ex_name, unified, tf)
                         want = _now_ms() - days * 86400_000
+                        # ── 向过去深回补（2026-09-03 甲案：REST 源无归档路径，
+                        #    用 fetcher 任意区间分块能力回挖存量最早点之前的历史；
+                        #    API 有多少回多少，早于上市的区间自然为空）──
+                        if first is not None and first > want:
+                            self._deep_backfill_backward(ex_name, unified, ex_sym, tf, want, first)
                         if last is None or last > want:
                             self._rest_gapfill(ex_name, unified, ex_sym, tf, window_days=days)
                         else:
