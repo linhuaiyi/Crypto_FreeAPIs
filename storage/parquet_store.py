@@ -1,4 +1,5 @@
 import os
+import fcntl
 import pandas as pd
 from typing import List, Optional
 from models import OHLCV
@@ -30,25 +31,44 @@ class ParquetStore:
 
         df_new = pd.DataFrame([r.to_dict() for r in records])
 
-        if os.path.exists(file_path):
-            df_existing = pd.read_parquet(file_path)
-            df_combined = pd.concat([df_existing, df_new], ignore_index=True)
-            # keep='last': 新拉取的数据覆盖同戳旧行, 保证未走完的周期
-            # (如月初只落盘了部分天数) 在后续拉取时被补全修正
-            df_combined.drop_duplicates(subset=['timestamp', 'exchange', 'symbol'], keep='last', inplace=True)
-            df_combined.sort_values('timestamp', inplace=True)
-            df_combined.reset_index(drop=True, inplace=True)
-            added = len(df_combined) - len(df_existing)
-        else:
-            df_combined = df_new.copy()
-            df_combined.sort_values('timestamp', inplace=True)
-            df_combined.reset_index(drop=True, inplace=True)
-            added = len(df_combined)
+        # 2026-09-04 甲案加固：进程间文件锁（fcntl）——读-合并-写的追加模型不是并发安全的；
+        # 无缝错峰部署（新容器先起、旧容器优雅退出）期间两进程会短暂并行写同一批文件，
+        # 锁将 read-modify-write 串行化，配合 keep='last' 去重收敛，消除丢失更新/交错。
+        # Windows 无 fcntl，降级为无锁（单进程场景不变）。
+        lock_path = file_path + ".lock"
+        lock_fd = None
+        try:
+            try:
+                lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR)
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            except (AttributeError, ImportError):
+                lock_fd = None  # 非 POSIX 平台降级
 
-        # 原子写: 先写临时文件再替换, 进程被杀时不会留下截断的损坏文件
-        tmp_path = file_path + '.tmp'
-        df_combined.to_parquet(tmp_path, index=False)
-        os.replace(tmp_path, file_path)
+            if os.path.exists(file_path):
+                df_existing = pd.read_parquet(file_path)
+                df_combined = pd.concat([df_existing, df_new], ignore_index=True)
+                # keep='last': 新拉取的数据覆盖同戳旧行, 保证未走完的周期
+                # (如月初只落盘了部分天数) 在后续拉取时被补全修正
+                df_combined.drop_duplicates(subset=['timestamp', 'exchange', 'symbol'], keep='last', inplace=True)
+                df_combined.sort_values('timestamp', inplace=True)
+                df_combined.reset_index(drop=True, inplace=True)
+                added = len(df_combined) - len(df_existing)
+            else:
+                df_combined = df_new.copy()
+                df_combined.sort_values('timestamp', inplace=True)
+                df_combined.reset_index(drop=True, inplace=True)
+                added = len(df_combined)
+
+            # 原子写: 先写临时文件再替换, 进程被杀时不会留下截断的损坏文件
+            tmp_path = file_path + '.tmp'
+            df_combined.to_parquet(tmp_path, index=False)
+            os.replace(tmp_path, file_path)
+        finally:
+            if lock_fd is not None:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(lock_fd)
         logger.info(f"[{exchange}] {symbol}: 写入 {len(df_new)} 条，去重后新增 {added} 条，文件已保存")
         return added
 

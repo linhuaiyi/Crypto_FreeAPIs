@@ -861,34 +861,9 @@ class SystemLauncher:
         def _poll_mark_price() -> int:
             total = 0
             now_ms = int(time.time() * 1000)
-            # Binance klines 最小粒度 1m, 需要至少几分钟的窗口
+            # 2026-09-04 甲案收敛（用户拍板）：binance mark_price 摘除（未来归 nc 合约通道）；
+            # 本轮询只留 deribit 本所。
             start_ms = now_ms - max(MARK_PRICE_INTERVAL_SEC, 300) * 1000
-
-            for symbol in ["BTCUSDT", "ETHUSDT"]:
-                try:
-                    records = mark_fetcher.fetch_binance(symbol, start_ms, now_ms)
-                    if records:
-                        rows = [r.to_dict() for r in records]
-                        # Fill index_price from premiumIndex (Binance
-                        # markPriceKlines only returns mark OHLC, not index).
-                        try:
-                            pi = requests.get(
-                                "https://fapi.binance.com/fapi/v1/premiumIndex",
-                                params={"symbol": symbol},
-                                timeout=10,
-                            ).json()
-                            ip = float(pi.get("indexPrice", 0))
-                            mp = float(pi.get("markPrice", 0))
-                            if ip > 0:
-                                for row in rows:
-                                    row["index_price"] = ip
-                                    row["basis"] = row.get("mark_price", mp) - ip
-                        except Exception:
-                            pass
-                        self._buffer.append("binance", "mark_price", symbol, pd.DataFrame(rows))
-                        total += len(records)
-                except Exception as e:
-                    logger.warning(f"MarkPrice Binance {symbol}: {e}")
 
             for symbol in ["BTC_USDC-PERPETUAL", "ETH_USDC-PERPETUAL", "SOL_USDC-PERPETUAL"]:
                 try:
@@ -994,31 +969,8 @@ class SystemLauncher:
 
         # FundingRate
         funding_fetcher = FundingRateFetcher()
-
-        def _binance_funding_with_snapshot(symbol: str, start_ms: int, end_ms: int):
-            """Historical events (authoritative funding_rate) enriched with
-            current mark_price/index_price from the realtime endpoint.
-
-            The /fundingRate history endpoint doesn't return mark/index; the
-            /premiumIndex realtime endpoint does but only gives the most
-            recent funding rate. Combine: take all historical events in the
-            poll window, then overlay current mark/index onto the latest one.
-            Older events keep mark/index=None (Binance doesn't expose historical
-            mark/index at the funding instant).
-            """
-            from dataclasses import replace as _replace
-            records = list(funding_fetcher.fetch_binance(symbol, start_ms, end_ms))
-            rt = funding_fetcher.fetch_binance_realtime(symbol)
-            if rt is None:
-                return records
-            if not records:
-                return [rt]
-            records[-1] = _replace(
-                records[-1],
-                mark_price=rt.mark_price,
-                index_price=rt.index_price,
-            )
-            return records
+        # 2026-09-04 甲案收敛（用户拍板）：binance/hyperliquid funding 摘除（真源=panel-collector
+        # 全史+横截面）；本轮询只留 deribit 本所。_binance_funding_with_snapshot 辅助函数一并移除。
 
         def _poll_funding_rate() -> int:
             total = 0
@@ -1046,15 +998,9 @@ class SystemLauncher:
                 return records
 
             tasks = [
-                ("binance", "BTCUSDT", lambda: _binance_funding_with_snapshot("BTCUSDT", start_ms, now_ms)),
-                ("binance", "ETHUSDT", lambda: _binance_funding_with_snapshot("ETHUSDT", start_ms, now_ms)),
-                ("binance", "SOLUSDT", lambda: _binance_funding_with_snapshot("SOLUSDT", start_ms, now_ms)),
                 ("deribit", "BTC_USDC-PERPETUAL", lambda: _deribit_funding_with_snapshot("BTC_USDC-PERPETUAL", start_ms, now_ms)),
                 ("deribit", "ETH_USDC-PERPETUAL", lambda: _deribit_funding_with_snapshot("ETH_USDC-PERPETUAL", start_ms, now_ms)),
                 ("deribit", "SOL_USDC-PERPETUAL", lambda: _deribit_funding_with_snapshot("SOL_USDC-PERPETUAL", start_ms, now_ms)),
-                ("hyperliquid", "BTC", lambda: funding_fetcher.fetch_hyperliquid("BTC", start_ts=start_ms, end_ts=now_ms)),
-                ("hyperliquid", "ETH", lambda: funding_fetcher.fetch_hyperliquid("ETH", start_ts=start_ms, end_ts=now_ms)),
-                ("hyperliquid", "SOL", lambda: funding_fetcher.fetch_hyperliquid("SOL", start_ts=start_ms, end_ts=now_ms)),
             ]
             for exchange, symbol, fn in tasks:
                 try:
