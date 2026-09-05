@@ -1,0 +1,7 @@
+# us-equity-collector 依赖（pin 实测版：quant-system receipts/20260905-us-equity-data-probe.md）
+# ⚠ yfinance 必须 pin 1.7.0：探查实测版；其消费 Yahoo 未文档化端点，版本漂移=字段/形状漂移风险
+yfinance==1.7.0
+pandas>=2.0
+pyarrow>=14.0
+PyYAML>=6.0
+requests>=2.31

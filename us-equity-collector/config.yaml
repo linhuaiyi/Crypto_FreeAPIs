@@ -1,0 +1,88 @@
+# us-equity-collector — 美股全池日频采集器（yfinance 单源 + 双源池清单，$0 零注册）
+# 模式: daily(日频防过期) / backfill(全史回补) / verify(自校验)
+# 可行性探查: quant-system receipts/20260905-us-equity-data-probe.md（yfinance 1.7.0 实测）
+# 模式骨架克隆 panel-collector；符号翻译见 symbol_translate.py
+
+global:
+  data_dir: "./data"                       # 相对本 config.yaml 所在目录（部署时亦可绝对路径）
+  log_level: "INFO"
+  timezone: "America/New_York"             # ET：交易日历/财报日口径
+  max_retries: 3
+  retry_delay_seconds: 5
+
+pool:                                      # 池清单（SymDir 净普通股 + Wikipedia S&P500 双源合并）
+  refresh_on_daily: true                   # daily 模式先刷池（--symbols 显式列表时自动跳过）
+  sources:
+    symdir_nasdaq: "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt"
+    symdir_other:  "https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt"
+    sp500_wiki:    "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
+  http_timeout_sec: 30
+  browser_ua: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+  filter_etf: true                         # ETF 列=Y 过滤（本采集器只收普通股）
+  filter_test_issue: true                  # Test Issue=Y 过滤
+  min_pool_symbols: 6000                   # verify 池数量核对下限（探查实测 7499，留管道萎缩余量）
+
+ohlcv:
+  enabled: true
+  auto_adjust: true                        # ⭐ 复权口径：close/open/high/low=分红再投资+拆分复权序列（探查实测口径）
+  include_today: false                     # 丢弃 ET 当日盘中未定稿行（湖侧 keep=last 语义下次日自然收口）
+  batch_size: 50                           # yf.download 线程批采分批（探查实测 25 只 1.9s）
+  batch_sleep_sec: 2.0                     # 批间隔（礼貌限速）
+  threads: 8                               # yfinance 内部线程池
+  daily_lookback_days: 10                  # daily 增量窗（日历日；保证周末/节假日跑也有≥5交易日回看）
+
+earnings:                                  # earnings_dates（est/actual/surprise%）
+  enabled: true
+  limit_periods: 8                         # 请求下限；Yahoo 实测返回约 25 期（探查口径一致）
+  per_symbol_sleep_sec: 0.15               # 逐只请求间隔
+
+fundamentals:                              # Ticker.info 快照（时点横截面，非时序）
+  enabled: true
+  per_symbol_sleep_sec: 0.15
+  fields:                                  # 拍平白名单（⚠ yfinance get_info() 键为 camelCase，实测 1.7.0；缺失=None）
+    - longName
+    - sector
+    - industry
+    - country
+    - currency
+    - exchange
+    - quoteType
+    - marketCap
+    - trailingPE
+    - forwardPE
+    - priceToBook
+    - dividendYield
+    - beta
+    - sharesOutstanding
+    - floatShares
+    - totalRevenue
+    - ebitda
+    - grossMargins
+    - operatingMargins
+    - profitMargins
+    - returnOnEquity
+    - returnOnAssets
+    - revenueGrowth
+    - earningsGrowth
+    - totalCash
+    - totalDebt
+    - currentRatio
+    - fiftyTwoWeekHigh
+    - fiftyTwoWeekLow
+    - trailingEps
+    - bookValue
+    - fullTimeEmployees
+
+news:                                      # 近端新闻条目（⚠ 无历史档案，仅滚动近端）
+  enabled: true
+  count_per_symbol: 5
+  per_symbol_sleep_sec: 0.15
+
+verify:
+  # 全池模式行数下限（daily 文件=近 lookback 窗全池行）
+  min_ohlcv_rows: 30000                    # 7500只×近10日历日(~7交易日) 保守下限
+  min_fundamentals_rows: 5000              # ≈池数
+  min_earnings_rows: 20000                 # 池数×8期 保守下限
+  min_news_rows: 2000                      # 非全池股票都有新闻，保守
+  symbol_mode_min_rows: 1                  # --symbols/--limit 测试模式下限（存在性检查为主）
+  max_age_hours: 26                        # 当日文件年龄上限（对齐 panel freshness_sla 惯例）
