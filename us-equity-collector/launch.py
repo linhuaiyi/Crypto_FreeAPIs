@@ -21,6 +21,12 @@ us-equity-collector — 美股全池日频采集器（yfinance 单源 + 双源�
 
 数据边界（README 详）：日频 only（1m 受 Yahoo 30 天硬顶不做日内）；auto_adjust=True 复权口径；
   ET 交易日历；news 无历史；Yahoo ToS 不授再分发 → 内部研究用。
+
+修复记录：
+  2026-09-05  fundamentals 落盘崩溃修复——yfinance get_info() 对无盈利/无数据公司返回字符串
+              'Infinity'/'N/A'/'-' 混入数值列（object dtype），pyarrow 写盘拒收（ArrowInvalid，
+              backfill 实测崩在 trailingPE）；collect_fundamentals 收尾对数值候选列统一
+              to_numeric(coerce)+±inf 显式置 NaN，字符串白名单字段保持原样。
 """
 
 from __future__ import annotations
@@ -47,6 +53,11 @@ from symbol_translate import from_yahoo_symbol, is_plain_common_symbol, normaliz
 
 SLOTS = ("pool", "ohlcv", "fundamentals", "earnings", "news")
 ET = ZoneInfo("America/New_York")
+
+# info 白名单（config fundamentals.fields）中本就为字符串的字段——fundamentals 收尾清洗时
+# 跳过 coerce 保持原样；其余字段一律按数值候选处理（yfinance 版本漂移新增字段默认安全）。
+_STRING_INFO_FIELDS = frozenset(
+    {"longName", "sector", "industry", "country", "currency", "exchange", "quoteType"})
 
 
 def _to_naive_dtindex(idx) -> pd.DatetimeIndex:
@@ -413,6 +424,14 @@ class UsEquityCollector:
                     log_warn(f"info {ys} 失败: {e}")
             time.sleep(sleep_sec)
         df = pd.DataFrame(rows) if rows else pd.DataFrame()
+        if not df.empty:
+            # 数值候选列统一清洗（2026-09-05 修复）：'Infinity' 经 to_numeric 解析为 float inf、
+            # 'N/A'/'-' coerce 为 NaN；±inf 显式置 NaN 防下游数学污染。字符串白名单字段原样。
+            for c in df.columns:
+                if c == "symbol" or c in _STRING_INFO_FIELDS:
+                    continue
+                s = pd.to_numeric(df[c], errors="coerce")
+                df[c] = s.replace([float("inf"), float("-inf")], float("nan"))
         log_info(f"fundamentals 汇总: {len(df)} 行, 失败 {n_fail} 只")
         return df
 
