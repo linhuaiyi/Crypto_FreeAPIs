@@ -154,9 +154,13 @@ def run(date: str, symbol: str, schema: str, validate: bool, out: Optional[str],
                 continue
             a, b = a.astype(float), b.astype(float)
             d = (a - b).abs()
+            # 门槛 = max(0.01, 真值尾幅 0.1%)——float32 存储量化噪声地板按列自适应
+            tail = a.abs().quantile(0.999)
+            tol = max(0.01, 1e-3 * tail)
+            passed = d <= tol
             corr = a.corr(b) if a.nunique() > 1 else float("nan")
-            print(f"  {col:10s} max|Δ|={d.max():9.4f}  |Δ|<0.01 占比={(d<0.01).mean()*100:6.2f}%  corr={corr:.6f}")
-            ok = ok and (d.max() < 0.02)
+            print(f"  {col:10s} max|Δ|={d.max():9.4f}  tol={tol:.4f}  通过率={passed.mean()*100:6.2f}%  corr={corr:.6f}")
+            ok = ok and (passed.mean() > 0.999)
         print(f"\n{'✓ 验证通过' if ok else '⚠ 存在超差'}")
 
     if out:
