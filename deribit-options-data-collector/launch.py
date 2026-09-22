@@ -21,9 +21,22 @@ import calendar
 import gc
 import os
 import signal
+import faulthandler
+
+# r19c(2026-09-20): USR1 触发全线程栈转储(诊断 GIL 饥饿/循环冻结的元凶线程;
+# 容器无 CAP_SYS_PTRACE, py-spy 不可用, faulthandler 是零依赖替代)
+faulthandler.enable()
 import sys
 import time
 import threading
+
+# r20e: uvloop 实验——降低循环机制开销(峰值窗单循环饱和缓解, #39 后续)
+try:
+    import uvloop
+    uvloop.install()
+    print("[launch] event loop = uvloop")
+except ImportError:
+    print("[launch] event loop = asyncio (uvloop 未安装)")
 
 import requests
 from dataclasses import dataclass
@@ -49,6 +62,7 @@ except ImportError:
     pass
 
 from storage.chunked_buffer import ChunkedBuffer
+from storage.buffer_worker import BufferProxy
 from fetchers.quote_fetcher import QuoteFetcher
 from fetchers.funding_rate import FundingRateFetcher
 from fetchers.mark_price import MarkPriceFetcher
@@ -99,15 +113,16 @@ PRUNE_HOUR = 3                          # 3am local time trigger
 DEFAULT_PRUNE_KEEP_DAYS = 14            # retain 14 days of data
 
 # Deribit WS 频道模板 — USDC-settled perpetuals
-DERIBIT_WS_CHANNELS = [
-    "ticker.BTC_USDC-PERPETUAL.100ms",
-    "ticker.ETH_USDC-PERPETUAL.100ms",
-    "ticker.SOL_USDC-PERPETUAL.100ms",
-]
+# r18(2026-09-20) 退役: DERIBIT_WS_CHANNELS(3条 PERPETUAL ticker)已删除——
+# 用户拍板基差/perp 域退出采集(信号内容由 funding_rate 覆盖, 重加≈5分钟)。
+# 同退役: WSBridge 桥接(仅服务 perp)、MarkPrice 轮询(perp 域+自求 basis 列)、BasisVol 线程(basis/vol_surface/iv_rank)。
 
 # Signal Activation intervals
-SPOT_PRICE_INTERVAL_SEC = 1
+SPOT_PRICE_INTERVAL_SEC = 5  # r19e: 1s→5s 削减 REST 轮询 GIL 争抢(哨兵阈值 15min 不受影响)
 GREEKS_INTERVAL_SEC = 5
+# r16(2026-09-19): raw 链模式——VPS 只采集不计算; greeks/vol_surface/iv_rank 由
+# 本地 datalake derived 作业承担(消除 GIL 停顿源, VPS 计算代价最小化)
+RAW_CHAIN_MODE = True
 BASIS_VOL_INTERVAL_SEC = 10
 SPOT_SYMBOLS = ["BTC_USDC", "ETH_USDC", "SOL_USDC"]  # Deribit USDC spot tickers
 
@@ -297,13 +312,27 @@ class GreeksProcessorThread(CollectorThread):
                     rfr = self._shared_state.get("risk_free_rate", 0.05)
 
                 # Linear (USDC-settled) options: BTC_USDC, ETH_USDC, SOL_USDC
-                usdc_chains = self._chain_fetcher.fetch_usdc_option_chains()
+                # r20b(2026-09-21): 三币种轮转+每 3 tick 才 fetch 一次——原每 tick
+                # 全量 fetch(10-30MB JSON 解析持 GIL 1-3s)是循环冻结尖峰主源；
+                # 改后解析量 -67%，单币种新鲜度 ~15s(采样架构足够)
+                if not hasattr(self, "_greeks_cursor"):
+                    self._greeks_cursor = 0
+                    self._greeks_cache = {}
+                if self._greeks_cursor % 3 == 0:
+                    self._greeks_cache = self._chain_fetcher.fetch_usdc_option_chains()
+                base = ("BTC_USDC", "ETH_USDC", "SOL_USDC")[self._greeks_cursor % 3]
+                self._greeks_cursor += 1
+                usdc_chains = {base: self._greeks_cache.get(base, [])}
                 for base, chain in usdc_chains.items():
                     if not chain:
                         continue
-                    result_df = self._greeks_proc.compute_batch(chain, risk_free_rate=rfr)
-                    if not result_df.empty:
-                        result_df = V.validate_options_greeks(result_df)
+                    # r16: raw 模式不做 BS 计算, 仅投影原始链(官方 deribit_* greeks 保留)
+                    if RAW_CHAIN_MODE:
+                        result_df = self._greeks_proc.build_raw_chain(chain)
+                    else:
+                        result_df = self._greeks_proc.compute_batch(chain, risk_free_rate=rfr)
+                        if not result_df.empty:
+                            result_df = V.validate_options_greeks(result_df)
                     if not result_df.empty:
                         self._buffer.append(
                             "deribit", "options_greeks", base, result_df,
@@ -361,7 +390,9 @@ class BasisVolProcessorThread(CollectorThread):
         while not self._shutdown.is_set():
             try:
                 self._compute_basis()
-                self._compute_vol_surface()
+                # r16: vol_surface/iv_rank 移交本地 derived 作业
+                if not RAW_CHAIN_MODE:
+                    self._compute_vol_surface()
             except Exception as e:
                 self._error_count += 1
                 logger.warning(f"[BasisVol] 计算异常: {e}")
@@ -670,6 +701,13 @@ class ResourceMonitor:
         if not self._process:
             return
 
+        # D2 第二刀: BufferWorker 存活监护(心跳过期/死亡→自动重启, 未落盘记录上限=队列深度)
+        try:
+            if self._buffer is not None:
+                self._buffer.check_health()
+        except Exception:
+            pass
+
         # 内存检查
         try:
             rss_mb = self._process.memory_info().rss / (1024**2)
@@ -725,7 +763,8 @@ class SystemLauncher:
         self._shutdown_event = threading.Event()
         self._collectors: List[CollectorThread] = []
         self._ws_fetcher: Optional[QuoteFetcher] = None
-        self._buffer: Optional[ChunkedBuffer] = None
+        # D2 第二刀: BufferProxy 为进程透明代理(同签名), pandas/parquet 落盘在子进程
+        self._buffer: Optional[BufferProxy] = None
         self._monitor: Optional[ResourceMonitor] = None
         self._start_time = 0.0
         self._data_dir = os.path.join(
@@ -749,6 +788,7 @@ class SystemLauncher:
 
         # 注册信号处理
         signal.signal(signal.SIGINT, self._signal_handler)
+        faulthandler.register(signal.SIGUSR1)  # r19c: kill -USR1 1 → 全线程栈转储(docker logs)
         signal.signal(signal.SIGTERM, self._signal_handler)
 
         try:
@@ -805,14 +845,19 @@ class SystemLauncher:
         flush_sec = config.get_value("storage", "chunked_buffer", "flush_interval_sec", default=300)
 
         self._data_dir = data_dir
-        self._buffer = ChunkedBuffer(
+        # D2 第二刀(2026-09-21): ChunkedBuffer 整体移入子进程——pandas/pyarrow 的
+        # GIL 工作(写盘/重启重放合并/GC)不再冻结采集循环。此时父进程仅主线程,
+        # fork 安全; 采集线程均在其后创建。
+        self._buffer = BufferProxy(
             data_dir=data_dir,
             max_rows=max_rows,
             max_memory_mb=max_mem,
             flush_interval_sec=flush_sec,
         )
         self._buffer.start_periodic_flush()
-        logger.info(f"ChunkedBuffer 初始化完成 (data_dir={data_dir})")
+        logger.info(
+            f"ChunkedBuffer(子进程 BufferWorker) 初始化完成 (data_dir={data_dir})"
+        )
 
     def _should_run(self, priority: str) -> bool:
         """检查指定优先级是否应启动。"""
@@ -829,83 +874,23 @@ class SystemLauncher:
 
         logger.info("── 启动 P0 级采集器 ──")
 
-        # WS Bridge: Deribit L1 报价
-        self._ws_fetcher = QuoteFetcher("deribit")
-        self._ws_fetcher.add_ws_channels(DERIBIT_WS_CHANNELS)
-        self._ws_fetcher.start_ws()
+        # r18: WS Bridge(QuoteFetcher+DERIBIT_WS_CHANNELS 永续频道)已退役
 
         # Options quote WS engine (quote.{instrument}) — provides
         # bid_size/ask_size coverage for the full options chain on every
         # greeks tick. Hourly refresh picks up new expiries.
+        # r18c(2026-09-20): 启动顺序反转——先 REST 发现填订阅字典，后连接。
+        # 原序(先连接后刷新)存在竞态：引擎空字典上线→动态补订被服务端静默丢弃
+        # (06:23 实测 26 请求 0 响应)→永久黑屏；连接期批量订阅是已验证可靠路径。
         self._options_ws = DeribitOptionsQuoteEngine()
-        self._options_ws.start()
-        time.sleep(2)  # let the WS connection establish before subscribing
         try:
-            self._options_ws.maybe_refresh(force=True)
+            self._options_ws.maybe_refresh(force=True)  # 未连接态=纯字典填充
         except Exception as e:
-            logger.warning(f"Options quote WS 初始订阅失败: {e}")
+            logger.warning(f"Options quote WS 初始发现失败: {e}")
+        self._options_ws.start()  # 连接期 _send_subscriptions 批量订阅(≤100/请求)
 
-        bridge = WSBridgeCollector(
-            quote_fetcher=self._ws_fetcher,
-            buffer=self._buffer,
-            shutdown_event=self._shutdown_event,
-            shared_state=self._shared_state,
-            state_lock=self._state_lock,
-        )
-        bridge.start()
-        self._collectors.append(bridge)
-
-        # MarkPrice REST 轮询
-        mark_fetcher = MarkPriceFetcher()
-
-        def _poll_mark_price() -> int:
-            total = 0
-            now_ms = int(time.time() * 1000)
-            # 2026-09-04 甲案收敛（用户拍板）：binance mark_price 摘除（未来归 nc 合约通道）；
-            # 本轮询只留 deribit 本所。
-            start_ms = now_ms - max(MARK_PRICE_INTERVAL_SEC, 300) * 1000
-
-            for symbol in ["BTC_USDC-PERPETUAL", "ETH_USDC-PERPETUAL", "SOL_USDC-PERPETUAL"]:
-                try:
-                    records = mark_fetcher.fetch_deribit(symbol, start_ms, now_ms)
-                    if records:
-                        rows = [r.to_dict() for r in records]
-                        # T3: fill index_price from the real Deribit settlement
-                        # index. fetch_deribit only returns mark klines, so we
-                        # pull the current index_price via ticker and attach it
-                        # to each row. This is approximate for historical rows
-                        # in the batch but ensures the column is non-NULL going
-                        # forward. The dedicated index_price stream provides
-                        # the precise sub-minute series.
-                        currency = symbol.split("-")[0]
-                        try:
-                            mdf = DeribitMarketDataFetcher()
-                            ip_snap = mdf.fetch_index_price(currency)
-                            if ip_snap and ip_snap.index_price > 0:
-                                for row in rows:
-                                    row["index_price"] = ip_snap.index_price
-                                    row["basis"] = row["mark_price"] - ip_snap.index_price
-                        except Exception as e:
-                            logger.debug(f"MarkPrice index fill {symbol}: {e}")
-                        df = pd.DataFrame(rows)
-                        df = V.validate_mark_price(df)
-                        if not df.empty:
-                            self._buffer.append("deribit", "mark_price", symbol, df)
-                            total += len(df)
-                except Exception as e:
-                    logger.warning(f"MarkPrice Deribit {symbol}: {e}")
-
-            return total
-
-        mark_poller = RESTPollerCollector(
-            name="MarkPrice",
-            priority="P0",
-            poll_interval_sec=MARK_PRICE_INTERVAL_SEC,
-            fetch_fn=_poll_mark_price,
-            shutdown_event=self._shutdown_event,
-        )
-        mark_poller.start()
-        self._collectors.append(mark_poller)
+        # r18: WSBridgeCollector 与 MarkPrice 轮询(perp 域, 含 basis 列自求)已退役
+        # 退役数据集: options_ticker(仅永续)、mark_price(perp)、basis
 
         # ── SpotPrice Poller (P0) — Deribit USDC spot tickers ──
         spot_fetcher = DeribitMarketDataFetcher()
@@ -1049,16 +1034,7 @@ class SystemLauncher:
         margin_poller.start()
         self._collectors.append(margin_poller)
 
-        # ── Basis/Vol Surface Processor (P1) ──
-        basis_vol_thread = BasisVolProcessorThread(
-            buffer=self._buffer,
-            shutdown_event=self._shutdown_event,
-            shared_state=self._shared_state,
-            state_lock=self._state_lock,
-            data_dir=self._data_dir,
-        )
-        basis_vol_thread.start()
-        self._collectors.append(basis_vol_thread)
+        # r18: BasisVol 线程(basis/vol_surface/iv_rank)已退役→本地 derived(DEBTS #30)
 
         # ── DVOL Collector (P1) — Deribit volatility index (T2) ──
         dvol_thread = DvolCollectorThread(
@@ -1230,6 +1206,11 @@ class SystemLauncher:
                 logger.info("parquet writers finalized (footers written)")
             except Exception as e:
                 logger.error(f"close_all_writers 失败: {e}")
+            # D2 第二刀: 优雅停止落盘子进程(worker 内部再 flush+close 一次, 幂等)
+            try:
+                self._buffer.shutdown()
+            except Exception as e:
+                logger.error(f"BufferWorker shutdown 失败: {e}")
 
         # 5. 停止 Monitor
         if self._monitor:
