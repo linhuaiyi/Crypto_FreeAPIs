@@ -130,8 +130,8 @@ def compute(df: pd.DataFrame, r: float, schema: str) -> pd.DataFrame:
     return out
 
 
-def run(date: str, symbol: str, schema: str, validate: bool, out: Optional[str], rfr: Optional[float]):
-    src = f"{GREEKS_DIR}/{symbol}_{date}.parquet"
+def run(date: str, symbol: str, schema: str, validate: bool, out: Optional[str], rfr: Optional[float], src_override: Optional[str] = None):
+    src = src_override or f"{GREEKS_DIR}/{symbol}_{date}.parquet"
     if not os.path.exists(src):
         print(f"✗ 输入不存在: {src}")
         return
@@ -177,5 +177,6 @@ if __name__ == "__main__":
     ap.add_argument("--validate", action="store_true")
     ap.add_argument("--rfr", type=float, default=None)
     ap.add_argument("--out", default=None)
+    ap.add_argument("--src", default=None, help="输入文件覆盖(默认 lake raw 路径)")
     a = ap.parse_args()
-    run(a.date, a.symbol, a.schema, a.validate, a.out, a.rfr)
+    run(a.date, a.symbol, a.schema, a.validate, a.out, a.rfr, a.src)
