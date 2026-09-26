@@ -135,6 +135,12 @@ def run(date: str, symbol: str, schema: str, validate: bool, out: Optional[str],
     if not os.path.exists(src):
         print(f"✗ 输入不存在: {src}")
         return
+    # 幂等保护(2026-09-26): 输入已含 BS 补列(31 列)则跳过——防滚动窗口重跑/重复补算产生列污染
+    import pyarrow.parquet as _pq
+    _names = list(_pq.ParquetFile(src).schema_arrow.names)
+    if "iv" in _names and "iv_source" in _names:
+        print(f"已是 {len(_names)} 列(含 BS 补列), 跳过: {src}")
+        return
     df = pd.read_parquet(src)
     r = rfr if rfr is not None else load_rfr(date)
     print(f"输入 {len(df)} 行 × {len(df.columns)} 列, r={r}")
