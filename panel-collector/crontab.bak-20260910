@@ -1,0 +1,18 @@
+*/30 * * * * /usr/bin/python3 /opt/nautilus_ares/bin/watermark_clean.py >> /var/log/watermark.log 2>&1
+15 2 * * * docker run --rm --memory 3g --cpu-shares 512 -v /opt/Crypto_FreeAPIs/nautilus-collector/data:/app/data -v /opt/Crypto_FreeAPIs/nautilus-collector/bin/merge_daily.py:/app/merge_daily.py:ro crypto-nc:20260905g python /app/merge_daily.py >> /opt/Crypto_FreeAPIs/nautilus-collector/logs/merge_daily.log 2>&1
+
+# Donchian Binance 每日02:30 Berlin — 9标的, vol目标45% (8/22恢复, 曾被整体替换丢失)
+30 2 * * * cd /opt/nautilus_ares && /opt/nautilus_ares/donchian_venv/bin/python scripts/vps/binance-terminal/donchian_live.py --live >> /opt/nautilus_ares/logs/donchian_binance.log 2>&1
+
+
+# Donchian看门狗: Binance+MT5策略异常Bark推送 (每30分钟)
+*/30 * * * * exec 9>/tmp/donchian_wd.lock; /opt/nautilus_ares/scripts/vps/binance-terminal/donchian_watchdog.sh
+45 10 * * * docker run --rm --entrypoint python3 -v /opt/Crypto_FreeAPIs_v2:/app -w /app/panel-collector crypto-collector:v2.1b-20260905 launch.py daily >> /opt/Crypto_FreeAPIs_v2/panel-collector/logs/panel_daily.log 2>&1
+# Donchian趋势跟踪(MT5线): 主跑08:00 + 兑底重跑08:40(周一开盘窗口MT5 IPC可能挂起,策略幂等双跑安全)
+0 8 * * 1-5 cd /root/mt5-terminal && /usr/bin/python3 donchian_live.py --live >> /root/mt5-terminal/donchian.log 2>&1
+40 8 * * 1-5 cd /root/mt5-terminal && /usr/bin/python3 donchian_live.py --live >> /root/mt5-terminal/donchian.log 2>&1
+# MT5容器计划停机: 周五23:30收盘后关 / 周一06:25开盘前开(auto-login 2min, 08:00 cron前就绪)
+30 23 * * 5 docker stop mt5-terminal >> /var/log/mt5_container.log 2>&1
+25 6 * * 1 docker start mt5-terminal >> /var/log/mt5_container.log 2>&1; sleep 150; /root/mt5-terminal/ensure_algo.sh >> /var/log/mt5_container.log 2>&1
+*/30 * * * * /opt/Crypto_FreeAPIs/nautilus-collector/nc_nightwatch.sh
+10 6 * * * cd /opt/Crypto_FreeAPIs/us-equity/us-equity-collector && /opt/Crypto_FreeAPIs/us-equity/venv/bin/python launch.py daily >> /opt/Crypto_FreeAPIs/us-equity/logs/us_equity_daily.log 2>&1
