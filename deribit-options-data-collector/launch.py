@@ -1180,15 +1180,6 @@ class SystemLauncher:
             except Exception:
                 pass
 
-        # 3.5 停止 Options quote WS engine (在 greeks 线程退出之后)
-        options_ws = getattr(self, "_options_ws", None)
-        if options_ws is not None:
-            try:
-                options_ws.stop()
-                logger.info("Options quote WS engine 已停止")
-            except Exception as e:
-                logger.warning(f"停止 Options quote WS 失败: {e}")
-
         # 4. 最终 flush — 确保内存中的数据全部落盘
         flushed_rows = 0
         if self._buffer:
@@ -1211,6 +1202,19 @@ class SystemLauncher:
                 self._buffer.shutdown()
             except Exception as e:
                 logger.error(f"BufferWorker shutdown 失败: {e}")
+
+        # 3.5（2026-12-31 P5a 移至此处，ares SPOOL_INCIDENT_20261218.md / DEBTS #38 根治）
+        #     原在第 3 步之后、第 4 步之前：5 个 WS 引擎逐个 stop()+15s+5s join 把 120s 停机预算
+        #     耗尽，第 4 步 flush+close_all_writers 从未执行 → 每次 stop 都丢整天 footer。
+        #     12-17 与 12-30 两次容器日志均在「[BasisVol] 退出」后戛然而止即此。
+        #     writers 先落盘（本地 IO，秒级），再用剩余预算关网络。
+        options_ws = getattr(self, "_options_ws", None)
+        if options_ws is not None:
+            try:
+                options_ws.stop()
+                logger.info("Options quote WS engine 已停止")
+            except Exception as e:
+                logger.warning(f"停止 Options quote WS 失败: {e}")
 
         # 5. 停止 Monitor
         if self._monitor:
